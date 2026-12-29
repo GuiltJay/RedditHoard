@@ -27,6 +27,23 @@ jobs:
           python -m pip install --upgrade pip
           pip install -r requirements.txt
 
+      - name: Restore Reddit configuration
+        env:
+          REDDIT_ENV_BASE64: ${{ secrets.REDDIT_ENV_BASE64 }}
+        run: |
+          if [ -z "$REDDIT_ENV_BASE64" ]; then
+            echo "REDDIT_ENV_BASE64 is not configured" >&2
+            exit 1
+          fi
+          umask 077
+          : > .env
+          chmod 600 .env
+          printf '%s' "$REDDIT_ENV_BASE64" | base64 --decode > .env
+          if [ ! -s .env ]; then
+            echo "Decoded Reddit configuration is empty" >&2
+            exit 1
+          fi
+
       - name: Run Scraper
         run: python main.py
       - name: Run Builder
