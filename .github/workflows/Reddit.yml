@@ -27,6 +27,9 @@ jobs:
           python -m pip install --upgrade pip
           pip install -r requirements.txt
 
+      - name: Test uploader
+        run: python -m unittest discover -s tests -v
+
       - name: Restore Reddit configuration
         env:
           REDDIT_ENV_BASE64: ${{ secrets.REDDIT_ENV_BASE64 }}

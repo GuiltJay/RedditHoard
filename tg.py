@@ -267,7 +267,7 @@ async def run_uploader():
         if resolved_id is None:
             logger.error("Failed to resolve channel. Exiting.")
             conn.close()
-            return
+            raise RuntimeError("Failed to resolve Telegram channel")
 
         await asyncio.sleep(2)
 
@@ -281,17 +281,16 @@ async def run_uploader():
                     if hash_val is None:
                         failed += 1
                         errors_list.append((filename, "hash_failed"))
-                        pbar.update(1)
                         continue
 
                     if already_uploaded(conn, hash_val):
                         skipped += 1
-                        pbar.update(1)
                         continue
 
                     max_retries = 10 if file_size > LARGE_FILE_THRESHOLD else 5
                     retries = 0
                     success = False
+                    failure_reason = None
 
                     while retries <= max_retries:
                         try:
@@ -354,6 +353,9 @@ async def run_uploader():
 
                         except FloodWait as e:
                             retries += 1
+                            if retries > max_retries:
+                                failure_reason = f"FloodWait: {e.value}s"
+                                break
                             wait_time = e.value + 5
                             logger.warning(
                                 f"FloodWait {e.value}s for {filename} "
@@ -375,8 +377,7 @@ async def run_uploader():
                                     f"Connection failed for {filename} "
                                     f"after {max_retries} retries: {e}"
                                 )
-                                failed += 1
-                                errors_list.append((filename, f"conn: {e}"))
+                                failure_reason = f"conn: {e}"
                                 break
 
                             delay = min(5 * (2 ** (retries - 1)), 120)
@@ -392,8 +393,7 @@ async def run_uploader():
                                 logger.error(
                                     f"RPCError for {filename}: {e}"
                                 )
-                                failed += 1
-                                errors_list.append((filename, str(e)))
+                                failure_reason = str(e)
                                 break
 
                             delay = min(5 * retries, 60)
@@ -406,7 +406,7 @@ async def run_uploader():
                     if not success and retries > max_retries:
                         logger.error(f"Max retries exceeded for {filename}")
                         failed += 1
-                        errors_list.append((filename, "max_retries"))
+                        errors_list.append((filename, failure_reason or "max_retries"))
 
                 except Exception as e:
                     logger.exception(
@@ -442,6 +442,8 @@ async def run_uploader():
     )
 
     conn.close()
+    if failed:
+        raise RuntimeError(f"{failed} file(s) failed to upload")
 
 if __name__ == "__main__":
     try:
