@@ -1,295 +1,176 @@
+import subprocess
+import static_ffmpeg
 import os
-import random
-import time
-import sqlite3
-import threading
-import traceback
+import logging
 import requests
-from datetime import datetime, timezone
-from urllib.parse import urlparse, unquote
-from concurrent.futures import ThreadPoolExecutor, as_completed
-from pathlib import PurePosixPath
-
+from pyrogram import Client, filters
 import praw
-from dotenv import load_dotenv
-from tqdm import tqdm
+import redgifs
+from PIL import Image
+from config import *
+from database import *
+import asyncio
 
-# ================= CONFIG =================
-
-FETCH_HOME = True
-FETCH_SAVED = True
-FETCH_SUBS = False
-
-POST_LIMIT_HOME = 200
-POST_LIMIT_SAVED = 50
-POST_LIMIT_PER_SUB = 35
-MAX_RANDOM_SUBS = 50
-MAX_WORKERS = 12
-
-DOWNLOAD_DIR = "downloads"
-DB_FILE = "reddit_stats.db"
-
-CUTOFF = time.time() - 24 * 3600
-TODAY = datetime.now(timezone.utc).strftime("%Y-%m-%d")
-
-# ================= SETUP =================
-
-os.makedirs(DOWNLOAD_DIR, exist_ok=True)
-
-load_dotenv()
-
+# Reddit API credentials
 reddit = praw.Reddit(
-    client_id=os.getenv("CLIENT_ID"),
-    client_secret=os.getenv("CLIENT_SECRET"),
-    user_agent=os.getenv("USER_AGENT"),
-    username=os.getenv("USERNAME"),
-    password=os.getenv("PASSWORD"),
+    client_id=os.environ["REDDIT_CLIENT_ID"],
+    client_secret=os.environ["REDDIT_CLIENT_SECRET"],
+    username=os.environ["REDDIT_USERNAME"],
+    password=os.environ["REDDIT_PASSWORD"],
+    user_agent=os.environ["REDDIT_USER_AGENT"],
+    check_for_async=False,
 )
 
-# ================= THREAD-SAFE DATABASE =================
+# Configure logging to file and console
+logging.basicConfig(
+    level=logging.INFO,
+    format='%(asctime)s - %(levelname)s - %(message)s',
+    handlers=[
+        logging.FileHandler("Reddit.log"),  # Log to file
+        logging.StreamHandler()  # Log to console
+    ]
+)
 
-db_lock = threading.Lock()
+# Suppress Pyrogram logs
+logging.getLogger("pyrogram").setLevel(logging.WARNING)
 
-_db_conn = sqlite3.connect(DB_FILE, check_same_thread=False)
+static_ffmpeg.add_paths()
 
-with _db_conn:
-    _db_conn.execute("""
-    CREATE TABLE IF NOT EXISTS posts (
-        post_id TEXT PRIMARY KEY,
-        subreddit TEXT,
-        created_utc INTEGER,
-        fetched_date TEXT,
-        downloaded_count INTEGER
-    )
-    """)
+# MongoDB setup
+database_name = "Spidydb"
+db = connect_to_mongodb(DATABASE, database_name)
+collection_name = COLLECTION_NAME
 
-    _db_conn.execute("""
-    CREATE TABLE IF NOT EXISTS daily_stats (
-        date TEXT,
-        source TEXT,
-        subreddit TEXT,
-        posts_fetched INTEGER,
-        files_downloaded INTEGER
-    )
-    """)
+# Pyrogram client
+app = Client("SpidyReddit", api_id=API_ID, api_hash=API_HASH, bot_token=BOT_TOKEN, workers=100)
 
-def post_exists(post_id):
-    with db_lock:
-        cur = _db_conn.cursor()
-        cur.execute("SELECT 1 FROM posts WHERE post_id=?", (post_id,))
-        return cur.fetchone() is not None
+# Get image URLs from a subreddit
+async def get_urls(subreddit_name):
+    urls = []
+    for submission in reddit.subreddit(subreddit_name).hot(limit=20):  # limit to 20 submissions
+        if "gallery" in submission.url:
+            submission = reddit.submission(url=submission.url)
+            for image_item in submission.media_metadata.values():
+                urls.append(image_item['s']['u'])
+        elif "redgif" in submission.url:
+            urls.append(submission.url)
+        elif submission.url.startswith("https://i.redd.it"):
+            urls.append(submission.url)
+    return urls
 
-def save_post(post_id, subreddit, created_utc, downloaded):
-    with db_lock:
-        with _db_conn:
-            _db_conn.execute("""
-                INSERT OR IGNORE INTO posts
-                (post_id, subreddit, created_utc, fetched_date, downloaded_count)
-                VALUES (?, ?, ?, ?, ?)
-            """, (post_id, subreddit, created_utc, TODAY, downloaded))
 
-def update_daily_stat(source, subreddit, files_downloaded):
-    with db_lock:
-        with _db_conn:
-            _db_conn.execute("""
-                INSERT INTO daily_stats
-                (date, source, subreddit, posts_fetched, files_downloaded)
-                VALUES (?, ?, ?, ?, ?)
-            """, (TODAY, source, subreddit, 1, files_downloaded))
-
-# ================= DOWNLOAD =================
-
-_files_lock = threading.Lock()
-_existing_files = set(os.listdir(DOWNLOAD_DIR))
-
-def download_file(url, filename):
-    if not url:
-        return 0
-
-    with _files_lock:
-        if filename in _existing_files:
-            return 0
-        _existing_files.add(filename)
-
+# Generate thumbnail using ffmpeg 
+def generate_thumbnail(video_path, output_path, timestamp="00:00:3"):
+    """Generate a thumbnail from a video using ffmpeg.
+    
+    Args:
+        video_path: Path to input video
+        output_path: Path to save thumbnail
+        timestamp: Time to extract frame (e.g. "00:00:01" or "5")
+    """
+    command = [
+        'ffmpeg',
+        '-ss', str(timestamp),  # Seek to timestamp
+        '-i', video_path,       # Input file
+        '-vframes', '1',        # Extract one frame
+        '-q:v', '2',           # High quality
+        '-y',                  # Overwrite output
+        output_path
+    ]
     try:
-        r = requests.get(url, timeout=30)
-        if r.status_code == 200:
-            path = os.path.join(DOWNLOAD_DIR, filename)
-            with open(path, "wb") as f:
-                f.write(r.content)
-            return 1
-        else:
-            with _files_lock:
-                _existing_files.discard(filename)
-            return 0
-    except Exception:
-        with _files_lock:
-            _existing_files.discard(filename)
-        return 0
+        subprocess.run(command, check=True, capture_output=True)
+        print(f"Thumbnail saved as {output_path}")
+    except subprocess.CalledProcessError as e:
+        print(f"Error generating thumbnail: {e}")
 
-# ================= HELPERS =================
 
-def get_url_extension(url):
-    """Extract file extension from a URL, ignoring query parameters."""
-    parsed = urlparse(url)
-    path = unquote(parsed.path)
-    ext = PurePosixPath(path).suffix
-    return ext if ext else ".jpg"
 
-# ================= PROCESS =================
-
-def process_post(submission, source):
-    # Skip comments that may appear in saved items
-    if not isinstance(submission, praw.models.Submission):
-        return 0
-
+# Generate thumbnail using vcsi
+def gen_thumbnail(file_name, output_filename):
+    command = [
+        'vcsi', file_name, '-t', '-g', '1x1',
+        'hidden',
+        '-o', output_filename
+    ]
     try:
-        created_utc = submission.created_utc
-    except Exception:
-        return 0
+        subprocess.run(command, check=True, capture_output=True)
+        print(f"Thumbnail saved as {output_filename}")
+    except subprocess.CalledProcessError as e:
+        print(f"Error generating thumbnail for {file_name}: {e}")
 
-    if created_utc < CUTOFF:
-        return 0
-
-    post_id = submission.id
-
-    if post_exists(post_id):
-        return 0
-
+# Download and compress image
+def download_and_compress_image(img_url, save_path="compressed.jpg"):
     try:
-        sub = submission.subreddit.display_name
-    except Exception:
-        sub = "unknown"
-
-    created = datetime.fromtimestamp(
-        created_utc, tz=timezone.utc
-    ).strftime("%Y%m%d_%H%M%S")
-
-    url = getattr(submission, "url", None)
-    if not url:
-        save_post(post_id, sub, created_utc, 0)
-        update_daily_stat(source, sub, 0)
-        return 0
-
-    dom = urlparse(url).netloc.lower()
-
-    downloaded = 0
-
-    try:
-        # Gallery posts
-        gallery_data = getattr(submission, "gallery_data", None)
-        media_metadata = getattr(submission, "media_metadata", None)
-
-        if gallery_data and isinstance(gallery_data, dict):
-            items = gallery_data.get("items", [])
-            if items and media_metadata and isinstance(media_metadata, dict):
-                for item in items:
-                    media_id = item.get("media_id")
-                    if not media_id:
-                        continue
-                    meta = media_metadata.get(media_id)
-                    if meta and isinstance(meta, dict) and meta.get("status") == "valid":
-                        s_data = meta.get("s")
-                        if s_data and isinstance(s_data, dict) and "u" in s_data:
-                            img_url = s_data["u"].replace("&amp;", "&")
-                            fname = f"{sub}-{post_id}-{media_id}.jpg"
-                            downloaded += download_file(img_url, fname)
-
-        # Reddit-hosted video
-        elif hasattr(submission, "media") and submission.media:
-            media = submission.media
-            if isinstance(media, dict):
-                video_data = media.get("reddit_video")
-                if video_data and isinstance(video_data, dict):
-                    video_url = video_data.get("fallback_url")
-                    if video_url:
-                        fname = f"{sub}-{post_id}-{created}.mp4"
-                        downloaded += download_file(video_url, fname)
-
-        # Direct image links
-        elif "i.redd.it" in dom or "preview.redd.it" in dom:
-            ext = get_url_extension(url)
-            fname = f"{sub}-{post_id}-{created}{ext}"
-            downloaded += download_file(url, fname)
-
+        response = requests.get(img_url, stream=True)
+        if response.status_code == 200:
+            with open(save_path, 'wb') as f:
+                for chunk in response.iter_content(1024):
+                    f.write(chunk)
+            with Image.open(save_path) as img:
+                # Convert RGBA to RGB if necessary
+                if img.mode == "RGBA":
+                    img = img.convert("RGB")
+                img.save(save_path, "JPEG")
+            return save_path
     except Exception as e:
-        print(f"[ERROR] {post_id}: {e}")
+        logging.error(f"Failed to download or compress image: {e}")
+        return None
 
-    save_post(post_id, sub, created_utc, downloaded)
-    update_daily_stat(source, sub, downloaded)
+# Download Redgif
+async def download_redgif(link):
+    try:
+        api = redgifs.API()
+        api.login()
+        gif_id = link.split("/")[-1].split('#')[0]
+        hd_url = api.get_gif(gif_id).urls.hd
+        file_path = f"{gif_id}.mp4"
+        api.download(hd_url, file_path)
+        return file_path
+    except Exception as e:
+        logging.error(f"Error downloading Redgif: {e}")
+        return None
+    finally:
+        api.close()
 
-    return downloaded
+# Async main function to process subreddit images
+async def main():
+    async with app:
+        subreddit_name = 'jav'  # Replace with your target subreddit
+        urls = await get_urls(subreddit_name)
+        uploaded_urls = []
 
-# ================= MAIN =================
+        for url in urls:
+            logging.info(f"Processing URL: {url}")  # This will now print and log
+            if not check_db(db, collection_name, url):
+                local_path = None
+                try:
+                    # Process images
+                    if any(ext in url.lower() for ext in ["jpg", "png", "jpeg"]):
+                        local_path = download_and_compress_image(url)
+                        await app.send_photo(LOG_ID, photo=local_path)
+                    # Process redgifs
+                    elif "redgif" in url:
+                        outp = "thumb.png"
+                        local_path = await download_redgif(url)
+                        generate_thumbnail(local_path, outp)
+                        await app.send_video(LOG_ID, video=local_path, thumb=outp)
 
-def main():
-    print("🔥 Reddit Hoarder + Analytics Engine")
+                    # If file downloaded, save the URL to the database and clean up
+                    if local_path:
+                        uploaded_urls.append(url)
+                        result = {"URL": url}
+                        insert_document(db, collection_name, result)
+                        os.remove(local_path)
 
-    submissions = []
+                except Exception as e:
+                    logging.error(f"Error processing URL {url}: {e}")
 
-    if FETCH_HOME:
-        print("➡️ Fetching home feed")
-        for s in reddit.front.new(limit=POST_LIMIT_HOME):
-            submissions.append((s, "home"))
+        # Log the result
+        if uploaded_urls:
+            logging.info(f"Uploaded images: {uploaded_urls}")
+        else:
+            logging.error("No images were uploaded to Telegram.")
 
-    if FETCH_SAVED:
-        print("➡️ Fetching saved posts")
-        user = reddit.user.me()
-        for s in user.saved(limit=POST_LIMIT_SAVED):
-            submissions.append((s, "saved"))
-
-    if FETCH_SUBS:
-        print("➡️ Fetching subscribed subreddits")
-        all_subs = list(reddit.user.subreddits(limit=None))
-        random.shuffle(all_subs)
-        chosen = all_subs[:MAX_RANDOM_SUBS]
-
-        for sub_obj in chosen:
-            print(f"[SUB] {sub_obj.display_name}")
-            for s in sub_obj.new(limit=POST_LIMIT_PER_SUB):
-                submissions.append((s, "sub"))
-
-    print(f"📊 Collected {len(submissions)} candidate posts")
-
-    total_downloaded = 0
-    errors = 0
-
-    with ThreadPoolExecutor(max_workers=MAX_WORKERS) as pool:
-        futures = {
-            pool.submit(process_post, s, source): (s, source)
-            for s, source in submissions
-        }
-
-        for f in tqdm(as_completed(futures), total=len(futures)):
-            try:
-                total_downloaded += f.result()
-            except Exception as e:
-                errors += 1
-                sub_obj, source = futures[f]
-                sub_id = getattr(sub_obj, "id", "unknown")
-                print(f"\n[FATAL] Post {sub_id} from {source}: {e}")
-                traceback.print_exc()
-
-    print(f"\n🔥 FINISHED")
-    print(f"📥 Files downloaded today: {total_downloaded}")
-    if errors:
-        print(f"⚠️ Errors encountered: {errors}")
-
-    print("\n📊 Today Summary:")
-    with db_lock:
-        cur = _db_conn.cursor()
-        cur.execute("""
-            SELECT source, COUNT(*), SUM(files_downloaded)
-            FROM daily_stats
-            WHERE date=?
-            GROUP BY source
-        """, (TODAY,))
-        rows = cur.fetchall()
-
-    for r in rows:
-        print(f"Source: {r[0]} | Posts: {r[1]} | Files: {r[2]}")
-
-    _db_conn.close()
-
+# Running the Pyrogram app and async main() properly
 if __name__ == "__main__":
-    main()
+    app.run(main())
