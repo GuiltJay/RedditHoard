@@ -21,7 +21,7 @@ FETCH_SAVED = True
 FETCH_SUBS = False
 
 POST_LIMIT_HOME = 200
-POST_LIMIT_SAVED = 50
+POST_LIMIT_SAVED = 1000
 POST_LIMIT_PER_SUB = 35
 MAX_RANDOM_SUBS = 50
 MAX_WORKERS = 12
@@ -148,7 +148,8 @@ def process_post(submission, source):
     except Exception:
         return 0
 
-    if created_utc < CUTOFF:
+    # Home ranking and saved-item order can both surface older posts.
+    if source == "sub" and created_utc < CUTOFF:
         return 0
 
     post_id = submission.id
@@ -190,21 +191,27 @@ def process_post(submission, source):
                     meta = media_metadata.get(media_id)
                     if meta and isinstance(meta, dict) and meta.get("status") == "valid":
                         s_data = meta.get("s")
-                        if s_data and isinstance(s_data, dict) and "u" in s_data:
-                            img_url = s_data["u"].replace("&amp;", "&")
-                            fname = f"{sub}-{post_id}-{media_id}.jpg"
-                            downloaded += download_file(img_url, fname)
+                        if s_data and isinstance(s_data, dict):
+                            if "mp4" in s_data:
+                                media_url, suffix = s_data["mp4"], ".gif.mp4"
+                            elif "gif" in s_data:
+                                media_url, suffix = s_data["gif"], ".gif"
+                            elif "u" in s_data:
+                                media_url, suffix = s_data["u"], ".jpg"
+                            else:
+                                continue
+                            fname = f"{sub}-{post_id}-{media_id}{suffix}"
+                            downloaded += download_file(media_url.replace("&amp;", "&"), fname)
 
         # Reddit-hosted video
-        elif hasattr(submission, "media") and submission.media:
-            media = submission.media
-            if isinstance(media, dict):
-                video_data = media.get("reddit_video")
-                if video_data and isinstance(video_data, dict):
-                    video_url = video_data.get("fallback_url")
-                    if video_url:
-                        fname = f"{sub}-{post_id}-{created}.mp4"
-                        downloaded += download_file(video_url, fname)
+        elif isinstance(getattr(submission, "media", None), dict) and submission.media.get("reddit_video"):
+            video_data = submission.media["reddit_video"]
+            if isinstance(video_data, dict):
+                video_url = video_data.get("fallback_url")
+                if video_url:
+                    suffix = ".gif.mp4" if video_data.get("is_gif") else ".mp4"
+                    fname = f"{sub}-{post_id}-{created}{suffix}"
+                    downloaded += download_file(video_url, fname)
 
         # Direct image links
         elif "i.redd.it" in dom or "preview.redd.it" in dom:
@@ -222,14 +229,24 @@ def process_post(submission, source):
 
 # ================= MAIN =================
 
+def deduplicate_candidates(submissions):
+    unique = {}
+    for submission, source in submissions:
+        if not isinstance(submission, praw.models.Submission):
+            continue
+        if submission.id not in unique or source == "saved":
+            unique[submission.id] = (submission, source)
+    return list(unique.values())
+
+
 def main():
     print("🔥 Reddit Hoarder + Analytics Engine")
 
     submissions = []
 
     if FETCH_HOME:
-        print("➡️ Fetching home feed")
-        for s in reddit.front.new(limit=POST_LIMIT_HOME):
+        print("➡️ Fetching personalized best home feed")
+        for s in reddit.front.best(limit=POST_LIMIT_HOME):
             submissions.append((s, "home"))
 
     if FETCH_SAVED:
@@ -249,7 +266,8 @@ def main():
             for s in sub_obj.new(limit=POST_LIMIT_PER_SUB):
                 submissions.append((s, "sub"))
 
-    print(f"📊 Collected {len(submissions)} candidate posts")
+    submissions = deduplicate_candidates(submissions)
+    print(f"📊 Collected {len(submissions)} unique candidate posts")
 
     total_downloaded = 0
     errors = 0
