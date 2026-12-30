@@ -1,5 +1,6 @@
 import os
 import random
+import sys
 import time
 import sqlite3
 import threading
@@ -11,6 +12,7 @@ from concurrent.futures import ThreadPoolExecutor, as_completed
 from pathlib import PurePosixPath
 
 import praw
+import prawcore
 from dotenv import load_dotenv
 from tqdm import tqdm
 
@@ -229,6 +231,66 @@ def process_post(submission, source):
 
 # ================= MAIN =================
 
+REQUIRED_ENV_VARS = ("CLIENT_ID", "CLIENT_SECRET", "USER_AGENT", "USERNAME", "PASSWORD")
+
+
+def validate_reddit_env():
+    missing = [name for name in REQUIRED_ENV_VARS if not (os.getenv(name) or "").strip()]
+    if missing:
+        raise RuntimeError(f"Missing required Reddit environment variable(s): {', '.join(missing)}")
+
+
+def describe_praw_error(exc):
+    response = getattr(exc, "response", None)
+    if response is None:
+        return f"Reddit API request failed ({type(exc).__name__}): {exc}"
+
+    status = getattr(response, "status_code", "unknown")
+    parsed = urlparse(getattr(response, "url", "") or "")
+    endpoint = f"{parsed.scheme}://{parsed.netloc}{parsed.path}" if parsed.netloc else parsed.path or "unknown"
+    headers = getattr(response, "headers", {}) or {}
+    content_type = headers.get("content-type", "")
+    server = headers.get("server", "")
+
+    parts = [f"Reddit API request failed: HTTP {status} on {endpoint}"]
+    meta = []
+    if content_type:
+        meta.append(f"content-type={content_type}")
+    if server:
+        meta.append(f"server={server}")
+    if meta:
+        parts.append(" (" + ", ".join(meta) + ")")
+
+    lines = ["".join(parts)]
+    body = getattr(response, "text", "") or ""
+    if "json" in content_type.lower():
+        try:
+            payload = response.json()
+        except Exception:
+            payload = None
+        if isinstance(payload, dict):
+            safe = {
+                k: payload[k]
+                for k in ("error", "error_description", "message", "reason")
+                if k in payload
+            }
+            if safe:
+                lines.append(f"Details: {safe}")
+    elif "blocked by network security" in body.lower():
+        lines.append(
+            "Reddit returned its network-security block page (even for an authenticated OAuth request)."
+        )
+        lines.append(
+            "GitHub-hosted runner cloud IPs (AWS/Azure) are commonly blocked by Reddit's edge policy."
+        )
+        lines.append(
+            "Verify with `python main.py` on a non-cloud machine: if it works there, run this workflow "
+            "on a self-hosted runner or locally; if it is also blocked there, check your Reddit app/account "
+            "standing or file a ticket with Reddit."
+        )
+    return "\n".join(lines)
+
+
 def deduplicate_candidates(submissions):
     unique = {}
     for submission, source in submissions:
@@ -241,30 +303,36 @@ def deduplicate_candidates(submissions):
 
 def main():
     print("🔥 Reddit Hoarder + Analytics Engine")
+    validate_reddit_env()
 
     submissions = []
 
-    if FETCH_HOME:
-        print("➡️ Fetching personalized best home feed")
-        for s in reddit.front.best(limit=POST_LIMIT_HOME):
-            submissions.append((s, "home"))
+    try:
+        if FETCH_HOME:
+            print("➡️ Fetching personalized best home feed")
+            for s in reddit.front.best(limit=POST_LIMIT_HOME):
+                submissions.append((s, "home"))
 
-    if FETCH_SAVED:
-        print("➡️ Fetching saved posts")
-        user = reddit.user.me()
-        for s in user.saved(limit=POST_LIMIT_SAVED):
-            submissions.append((s, "saved"))
+        if FETCH_SAVED:
+            print("➡️ Fetching saved posts")
+            user = reddit.user.me()
+            for s in user.saved(limit=POST_LIMIT_SAVED):
+                submissions.append((s, "saved"))
 
-    if FETCH_SUBS:
-        print("➡️ Fetching subscribed subreddits")
-        all_subs = list(reddit.user.subreddits(limit=None))
-        random.shuffle(all_subs)
-        chosen = all_subs[:MAX_RANDOM_SUBS]
+        if FETCH_SUBS:
+            print("➡️ Fetching subscribed subreddits")
+            all_subs = list(reddit.user.subreddits(limit=None))
+            random.shuffle(all_subs)
+            chosen = all_subs[:MAX_RANDOM_SUBS]
 
-        for sub_obj in chosen:
-            print(f"[SUB] {sub_obj.display_name}")
-            for s in sub_obj.new(limit=POST_LIMIT_PER_SUB):
-                submissions.append((s, "sub"))
+            for sub_obj in chosen:
+                print(f"[SUB] {sub_obj.display_name}")
+                for s in sub_obj.new(limit=POST_LIMIT_PER_SUB):
+                    submissions.append((s, "sub"))
+    except prawcore.exceptions.ResponseException as e:
+        print(describe_praw_error(e), file=sys.stderr)
+        _db_conn.close()
+        raise SystemExit(1) from e
 
     submissions = deduplicate_candidates(submissions)
     print(f"📊 Collected {len(submissions)} unique candidate posts")

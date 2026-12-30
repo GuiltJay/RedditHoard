@@ -1,8 +1,10 @@
 import importlib.util
+import io
 import os
 import tempfile
 import time
 import unittest
+from contextlib import redirect_stderr
 from pathlib import Path
 from types import SimpleNamespace
 from unittest.mock import Mock, patch
@@ -96,6 +98,57 @@ class ScraperTest(unittest.TestCase):
         front.best.assert_called_once_with(limit=200)
         front.new.assert_not_called()
         user.saved.assert_called_once_with(limit=1000)
+
+    def test_validate_reddit_env_reports_missing_keys_without_values(self):
+        with patch.dict(os.environ, {'PASSWORD': '   '}, clear=False):
+            with self.assertRaises(RuntimeError) as ctx:
+                self.scraper.validate_reddit_env()
+        self.assertIn('PASSWORD', str(ctx.exception))
+        self.assertNotIn('secret', str(ctx.exception))
+
+    def test_describe_praw_error_reports_network_security_block_without_query_params(self):
+        response = SimpleNamespace(
+            status_code=403,
+            url='https://oauth.reddit.com/best?limit=100&raw_json=1',
+            headers={'content-type': 'text/html', 'server': 'snooserv'},
+            text="<html>You've been blocked by network security.</html>",
+        )
+        exc = self.scraper.prawcore.exceptions.Forbidden(response)
+        message = self.scraper.describe_praw_error(exc)
+        self.assertIn('HTTP 403 on https://oauth.reddit.com/best', message)
+        self.assertNotIn('raw_json', message)
+        self.assertNotIn('limit=100', message)
+        self.assertIn('network-security block page', message)
+        self.assertIn('self-hosted runner', message)
+
+    def test_describe_praw_error_extracts_safe_json_fields(self):
+        response = SimpleNamespace(
+            status_code=403,
+            url='https://oauth.reddit.com/api/v1/me?raw_json=1',
+            headers={'content-type': 'application/json; charset=UTF-8', 'server': 'snooserv'},
+            text='{}',
+            json=lambda: {'error': 'forbidden', 'message': 'Forbidden', 'access_token': 'should-not-leak'},
+        )
+        exc = self.scraper.prawcore.exceptions.Forbidden(response)
+        message = self.scraper.describe_praw_error(exc)
+        self.assertIn('forbidden', message)
+        self.assertNotIn('should-not-leak', message)
+
+    def test_main_exits_cleanly_with_actionable_error_on_reddit_block(self):
+        response = SimpleNamespace(
+            status_code=403,
+            url='https://oauth.reddit.com/best?limit=100&raw_json=1',
+            headers={'content-type': 'text/html', 'server': 'snooserv'},
+            text="<html>You've been blocked by network security.</html>",
+        )
+        front = SimpleNamespace(best=Mock(side_effect=self.scraper.prawcore.exceptions.Forbidden(response)))
+        self.scraper.reddit = SimpleNamespace(front=front)
+        stderr = io.StringIO()
+        with redirect_stderr(stderr), self.assertRaises(SystemExit) as ctx:
+            self.scraper.main()
+        self.assertEqual(ctx.exception.code, 1)
+        self.assertIn('HTTP 403 on https://oauth.reddit.com/best', stderr.getvalue())
+        self.assertIn('network-security block page', stderr.getvalue())
 
 
 if __name__ == '__main__':
